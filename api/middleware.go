@@ -196,6 +196,12 @@ func csrfMiddleware() gin.HandlerFunc {
 func securityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		// TODO(security): Enforcing script-src without 'unsafe-eval'/'unsafe-inline'
+		// requires migrating templates from Alpine.js runtime expressions to @alpinejs/csp
+		// and per-request script nonces in a later phase.
+		c.Header("Content-Security-Policy", "object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
 
 		path := c.Request.URL.Path
 		isEpubResource := strings.Contains(path, "/epub/resource/")
@@ -450,6 +456,8 @@ func gzipMiddleware() gin.HandlerFunc {
 		if strings.Contains(path, "/stream") ||
 			strings.Contains(path, "/dl") ||
 			strings.Contains(path, "/download/") ||
+			strings.Contains(path, "/thumb") ||
+			strings.Contains(path, "/proxy/image") ||
 			strings.Contains(path, "/cbz/page") ||
 			strings.Contains(path, "/epub/resource") ||
 			strings.HasPrefix(path, "/webdav") ||

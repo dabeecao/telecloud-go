@@ -27,6 +27,7 @@ func (h *Handler) handleGetLogin(c *gin.Context) {
 	setCSRFCookie(c)
 	c.HTML(http.StatusOK, "login.html", gin.H{
 		"version": h.cfg.Version,
+		"asset_v": h.AssetVersion(),
 	})
 }
 
@@ -144,6 +145,7 @@ func (h *Handler) handleGetResetAdmin(c *gin.Context) {
 	setCSRFCookie(c)
 	c.HTML(http.StatusOK, "reset-admin.html", gin.H{
 		"version": h.cfg.Version,
+		"asset_v": h.AssetVersion(),
 	})
 }
 

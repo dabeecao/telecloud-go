@@ -33,6 +33,7 @@ func (h *Handler) handleGetSetup(c *gin.Context) {
 
 	c.HTML(http.StatusOK, "setup.html", gin.H{
 		"version":         h.cfg.Version,
+		"asset_v":         h.AssetVersion(),
 		"api_id":          apiIDShow,
 		"api_hash":        apiHashShow,
 		"has_default_api": config.DefaultAPIIDStr != "" && config.DefaultAPIIDStr != "0",

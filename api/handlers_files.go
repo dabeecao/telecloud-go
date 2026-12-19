@@ -138,37 +138,66 @@ func (h *Handler) handleGetIndex(c *gin.Context) {
 		}
 	}
 
+	theme := database.GetUserSetting(sessionUsername, "theme")
+	telegramUserID := database.GetUserSetting(sessionUsername, "telegram_user_id")
+	botPoolUploadFolder := database.GetUserSetting(sessionUsername, "bot_pool_upload_folder")
+	if botPoolUploadFolder == "" {
+		botPoolUploadFolder = "TelegramUpload"
+	}
+	globalS3Enabled := database.GetSetting("s3_enabled") == "true"
+
+	bootstrap := gin.H{
+		"is_logged_in":           true,
+		"is_admin":               isAdmin,
+		"storage_used":           userStorageUsed,
+		"webdav_enabled":         webdavEnabled,
+		"webdav_user":            webdavUser,
+		"upload_api_enabled":     uploadAPIEnabled,
+		"upload_api_key":         uploadAPIKey,
+		"global_webdav_enabled":  globalWebdavEnabled,
+		"global_api_enabled":     globalUploadAPIEnabled,
+		"webauthn_rpid":          currentRPID,
+		"webauthn_rporigin":      originsStr,
+		"theme":                  theme,
+		"s3_enabled":             s3Enabled,
+		"s3_access_key":          s3AccessKey,
+		"s3_secret_key":          s3SecretKey,
+		"global_s3_enabled":      globalS3Enabled,
+		"force_change":           forcePasswordChange,
+		"log_group_id":           logGroupID,
+		"bot_tokens":             botTokens,
+		"bot_statuses":           botStatusesStr,
+		"telegram_user_id":       telegramUserID,
+		"bot_pool_upload_folder": botPoolUploadFolder,
+	}
+
 	c.HTML(http.StatusOK, "index.html", gin.H{
-		"webdav_enabled":        webdavEnabled,
-		"global_webdav_enabled": globalWebdavEnabled,
-		"webdav_user":           webdavUser,
-		"s3_enabled":            s3Enabled,
-		"global_s3_enabled":     database.GetSetting("s3_enabled") == "true",
-		"s3_access_key":         s3AccessKey,
-		"s3_secret_key":         s3SecretKey,
-		"upload_api_enabled":    uploadAPIEnabled,
-		"global_api_enabled":    globalUploadAPIEnabled,
-		"upload_api_key":        uploadAPIKey,
-		"webauthn_rpid":         currentRPID,
-		"webauthn_rporigin":     originsStr,
-		"version":               h.cfg.Version,
-		"is_admin":              isAdmin,
-		"username":              sessionUsername,
-		"storage_used":          userStorageUsed,
-		"theme":                 database.GetUserSetting(sessionUsername, "theme"),
-		"force_change":          forcePasswordChange,
-		"log_group_id":          logGroupID,
-		"bot_tokens":            botTokens,
-		"bot_statuses":          botStatusesStr,
-		"bot_admin_ids":         botAdminIDs,
-		"telegram_user_id":      database.GetUserSetting(sessionUsername, "telegram_user_id"),
-		"bot_pool_upload_folder": func() string {
-			f := database.GetUserSetting(sessionUsername, "bot_pool_upload_folder")
-			if f == "" {
-				return "TelegramUpload"
-			}
-			return f
-		}(),
+		"bootstrap":              bootstrap,
+		"webdav_enabled":         webdavEnabled,
+		"global_webdav_enabled":  globalWebdavEnabled,
+		"webdav_user":            webdavUser,
+		"s3_enabled":             s3Enabled,
+		"global_s3_enabled":      globalS3Enabled,
+		"s3_access_key":          s3AccessKey,
+		"s3_secret_key":          s3SecretKey,
+		"upload_api_enabled":     uploadAPIEnabled,
+		"global_api_enabled":     globalUploadAPIEnabled,
+		"upload_api_key":         uploadAPIKey,
+		"webauthn_rpid":          currentRPID,
+		"webauthn_rporigin":      originsStr,
+		"version":                h.cfg.Version,
+		"asset_v":                h.AssetVersion(),
+		"is_admin":               isAdmin,
+		"username":               sessionUsername,
+		"storage_used":           userStorageUsed,
+		"theme":                  theme,
+		"force_change":           forcePasswordChange,
+		"log_group_id":           logGroupID,
+		"bot_tokens":             botTokens,
+		"bot_statuses":           botStatusesStr,
+		"bot_admin_ids":          botAdminIDs,
+		"telegram_user_id":       telegramUserID,
+		"bot_pool_upload_folder": botPoolUploadFolder,
 	})
 }
 
@@ -236,6 +265,75 @@ func (h *Handler) handleGetFiles(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"files":        files,
 		"storage_used": storageUsed,
+	})
+}
+
+func (h *Handler) handleSearchFiles(c *gin.Context) {
+	q := strings.TrimSpace(c.Query("q"))
+	if q == "" {
+		c.JSON(http.StatusOK, gin.H{"files": []database.File{}, "query": ""})
+		return
+	}
+
+	limit := 100
+	if rawLimit := c.Query("limit"); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed <= 200 {
+			limit = parsed
+		}
+	}
+
+	username := c.GetString("username")
+	isAdmin := c.GetBool("is_admin")
+
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(q))
+	likePattern := "%" + escaped + "%"
+
+	var files []database.File
+	// RULE 1: strictly scoped to owner (even for admin).
+	// RULE 5: ANSI LOWER/LIKE/ESCAPE works identically on SQLite, MySQL, and PostgreSQL.
+	err := database.RODB.Select(
+		&files,
+		`SELECT * FROM files
+		 WHERE owner = ?
+		   AND deleted_at IS NULL
+		   AND (is_folder = TRUE OR message_id IS NOT NULL)
+		   AND LOWER(filename) LIKE ? ESCAPE '\'
+		 ORDER BY is_folder DESC, id DESC
+		 LIMIT ?`,
+		username, likePattern, limit,
+	)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "search_failed"})
+		return
+	}
+
+	if isAdmin {
+		var activeUsers []string
+		database.RODB.Select(&activeUsers, "SELECT username FROM child_accounts")
+		userMap := make(map[string]bool, len(activeUsers))
+		for _, u := range activeUsers {
+			userMap[u] = true
+		}
+		filtered := make([]database.File, 0, len(files))
+		for _, f := range files {
+			if f.Path == "/" && f.IsFolder && userMap[f.Filename] {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		files = filtered
+	}
+
+	for i := range files {
+		decorateFileForResponse(&files[i], username, isAdmin)
+	}
+	if files == nil {
+		files = []database.File{}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"files": files,
+		"query": q,
 	})
 }
 
@@ -1392,6 +1490,20 @@ func (h *Handler) handleRenameFile(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "renamed", "new_name": uniqueName})
 }
 
+func serveThumbnailFile(c *gin.Context, thumbPath string) {
+	c.Header("Cache-Control", "private, max-age=86400")
+	c.Header("ETag", fmt.Sprintf(`"thumb-%s"`, filepath.Base(thumbPath)))
+	c.File(thumbPath)
+}
+
+func serveTelegramStreamError(c *gin.Context, label string, err error) {
+	fmt.Printf("[%s] Stream error: %v\n", label, err)
+	if !c.Writer.Written() {
+		c.Header("Cache-Control", "no-store")
+		c.AbortWithStatus(http.StatusBadGateway)
+	}
+}
+
 func (h *Handler) handleGetThumb(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -1404,7 +1516,7 @@ func (h *Handler) handleGetThumb(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
-	c.File(*item.ThumbPath)
+	serveThumbnailFile(c, *item.ThumbPath)
 }
 
 func (h *Handler) handleStreamFile(c *gin.Context) {
@@ -1421,7 +1533,7 @@ func (h *Handler) handleStreamFile(c *gin.Context) {
 	}
 
 	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
-		fmt.Printf("[Stream] Error serving file %d: %v\n", id, err)
+		serveTelegramStreamError(c, fmt.Sprintf("Stream %d", id), err)
 	}
 }
 
@@ -1439,13 +1551,13 @@ func (h *Handler) handleDownloadFile(c *gin.Context) {
 	}
 
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, item.Filename))
-	if item.MimeType != nil {
+	if item.MimeType != nil && *item.MimeType != "" && *item.MimeType != "application/octet-stream" {
 		c.Header("Content-Type", *item.MimeType)
 	}
 	c.SetCookie("dl_started", "1", 15, "/", "", false, false)
 
 	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
-		fmt.Println("Stream error:", err)
+		serveTelegramStreamError(c, fmt.Sprintf("Download %d", id), err)
 	}
 }
 
@@ -2083,7 +2195,7 @@ func (h *Handler) handleTempStreamFile(c *gin.Context) {
 	}
 
 	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
-		log.Printf("[TempStream] ServeTelegramFile error: %v", err)
+		serveTelegramStreamError(c, "TempStream", err)
 	}
 }
 

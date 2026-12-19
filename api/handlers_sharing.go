@@ -91,6 +91,7 @@ func (h *Handler) handleGetSharedFile(c *gin.Context) {
 		c.HTML(http.StatusNotFound, "error.html", gin.H{
 			"error_message": "File not found or link has been revoked.",
 			"version":       h.cfg.Version,
+			"asset_v":       h.AssetVersion(),
 		})
 		return
 	}
@@ -100,6 +101,7 @@ func (h *Handler) handleGetSharedFile(c *gin.Context) {
 			"filename": item.Filename,
 			"token":    token,
 			"version":  h.cfg.Version,
+			"asset_v":  h.AssetVersion(),
 		})
 		return
 	}
@@ -114,6 +116,7 @@ func (h *Handler) handleGetSharedFile(c *gin.Context) {
 			"created_at":      item.CreatedAt.Format("2006-01-02 15:04:05"),
 			"token":           token,
 			"version":         h.cfg.Version,
+			"asset_v":         h.AssetVersion(),
 			"share_views":     item.ShareViews,
 			"share_downloads": item.ShareDownloads,
 		})
@@ -136,6 +139,7 @@ func (h *Handler) handleGetSharedFile(c *gin.Context) {
 		"token":           token,
 		"has_thumb":       hasThumb,
 		"version":         h.cfg.Version,
+		"asset_v":         h.AssetVersion(),
 		"share_views":     item.ShareViews,
 		"share_downloads": item.ShareDownloads,
 	})
@@ -205,16 +209,8 @@ func (h *Handler) handleStreamSharedFile(c *gin.Context) {
 		return
 	}
 
-	if item.MimeType != nil {
-		mime := *item.MimeType
-		if strings.HasSuffix(strings.ToLower(item.Filename), ".mkv") {
-			mime = "video/webm"
-		}
-		c.Header("Content-Type", mime)
-	}
-
 	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
-		fmt.Printf("[SharedStream] Error serving file %s: %v\n", token, err)
+		serveTelegramStreamError(c, fmt.Sprintf("SharedStream %s", token), err)
 	}
 
 }
@@ -239,12 +235,14 @@ func (h *Handler) handleDownloadSharedFile(c *gin.Context) {
 	}
 
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, item.Filename))
-	if item.MimeType != nil {
+	if item.MimeType != nil && *item.MimeType != "" && *item.MimeType != "application/octet-stream" {
 		c.Header("Content-Type", *item.MimeType)
 	}
 	c.SetCookie("dl_started", "1", 15, "/", "", false, false)
 
-	tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg)
+	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
+		serveTelegramStreamError(c, fmt.Sprintf("SharedDownload %s", token), err)
+	}
 }
 
 func (h *Handler) handleGetSharedThumb(c *gin.Context) {
@@ -259,7 +257,7 @@ func (h *Handler) handleGetSharedThumb(c *gin.Context) {
 		c.AbortWithStatus(http.StatusForbidden)
 		return
 	}
-	c.File(*item.ThumbPath)
+	serveThumbnailFile(c, *item.ThumbPath)
 }
 
 // resolveSharedFileInFolder resolves a file by ID under a shared token.
@@ -318,15 +316,9 @@ func (h *Handler) handleStreamSharedFileInFolder(c *gin.Context) {
 		return
 	}
 
-	if item.MimeType != nil {
-		mime := *item.MimeType
-		if strings.HasSuffix(strings.ToLower(item.Filename), ".mkv") {
-			mime = "video/webm"
-		}
-		c.Header("Content-Type", mime)
+	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
+		serveTelegramStreamError(c, fmt.Sprintf("SharedFolderStream %s/%d", token, id), err)
 	}
-
-	tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg)
 }
 
 func (h *Handler) handleDownloadSharedFileInFolder(c *gin.Context) {
@@ -351,12 +343,14 @@ func (h *Handler) handleDownloadSharedFileInFolder(c *gin.Context) {
 	}
 
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, item.Filename))
-	if item.MimeType != nil {
+	if item.MimeType != nil && *item.MimeType != "" && *item.MimeType != "application/octet-stream" {
 		c.Header("Content-Type", *item.MimeType)
 	}
 	c.SetCookie("dl_started", "1", 15, "/", "", false, false)
 
-	tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg)
+	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
+		serveTelegramStreamError(c, fmt.Sprintf("SharedFolderDownload %s/%d", token, id), err)
+	}
 }
 
 func (h *Handler) handleGetSharedFileThumbInFolder(c *gin.Context) {
@@ -373,7 +367,7 @@ func (h *Handler) handleGetSharedFileThumbInFolder(c *gin.Context) {
 		return
 	}
 
-	c.File(*item.ThumbPath)
+	serveThumbnailFile(c, *item.ThumbPath)
 }
 
 func (h *Handler) handleGetDirectDownload(c *gin.Context) {
@@ -404,11 +398,13 @@ func (h *Handler) handleGetDirectDownload(c *gin.Context) {
 	}
 
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, item.Filename))
-	if item.MimeType != nil {
+	if item.MimeType != nil && *item.MimeType != "" && *item.MimeType != "application/octet-stream" {
 		c.Header("Content-Type", *item.MimeType)
 	}
 
-	tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg)
+	if err := tgclient.ServeTelegramFile(c.Request, c.Writer, item, h.cfg); err != nil {
+		serveTelegramStreamError(c, fmt.Sprintf("DirectDownload %d", item.ID), err)
+	}
 }
 
 func (h *Handler) handleShareFile(c *gin.Context) {

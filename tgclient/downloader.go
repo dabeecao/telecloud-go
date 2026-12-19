@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,14 +18,16 @@ import (
 	"telecloud/database"
 
 	"github.com/gotd/td/tg"
+	"golang.org/x/sync/singleflight"
 )
 
-// BlockCache implements a thread-safe LRU cache for file chunks.
+// BlockCache implements a thread-safe byte-budget LRU cache for file chunks.
 type BlockCache struct {
-	mu       sync.Mutex
-	capacity int
-	ll       *list.List
-	cache    map[string]*list.Element
+	mu        sync.Mutex
+	maxBytes  int64
+	currBytes int64
+	ll        *list.List
+	cache     map[string]*list.Element
 }
 
 type cacheEntry struct {
@@ -31,9 +35,12 @@ type cacheEntry struct {
 	value []byte
 }
 
-func NewBlockCache(capacity int) *BlockCache {
+func NewBlockCache(maxBytes int64) *BlockCache {
+	if maxBytes <= 0 {
+		maxBytes = 128 * 1024 * 1024
+	}
 	return &BlockCache{
-		capacity: capacity,
+		maxBytes: maxBytes,
 		ll:       list.New(),
 		cache:    make(map[string]*list.Element),
 	}
@@ -50,16 +57,23 @@ func (c *BlockCache) Get(key string) ([]byte, bool) {
 }
 
 func (c *BlockCache) Add(key string, value []byte) {
+	size := int64(len(value))
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ele, hit := c.cache[key]; hit {
-		c.ll.MoveToFront(ele)
-		ele.Value.(*cacheEntry).value = value
+	if size > c.maxBytes {
 		return
 	}
-	ele := c.ll.PushFront(&cacheEntry{key, value})
-	c.cache[key] = ele
-	if c.ll.Len() > c.capacity {
+	if ele, hit := c.cache[key]; hit {
+		entry := ele.Value.(*cacheEntry)
+		c.currBytes += size - int64(len(entry.value))
+		entry.value = value
+		c.ll.MoveToFront(ele)
+	} else {
+		ele := c.ll.PushFront(&cacheEntry{key, value})
+		c.cache[key] = ele
+		c.currBytes += size
+	}
+	for c.currBytes > c.maxBytes && c.ll.Len() > 0 {
 		c.removeOldest()
 	}
 }
@@ -69,14 +83,34 @@ func (c *BlockCache) removeOldest() {
 	if ele != nil {
 		c.ll.Remove(ele)
 		kv := ele.Value.(*cacheEntry)
+		c.currBytes -= int64(len(kv.value))
 		delete(c.cache, kv.key)
 	}
 }
 
+func (c *BlockCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	c.cache = make(map[string]*list.Element)
+	c.currBytes = 0
+}
+
+type locationCacheKey struct {
+	api   *tg.Client
+	msgID int
+}
+
+const maxPerSessionChunkFetches = 6
+
 var (
-	locationCache    = make(map[int]*cachedLocation)
-	cacheMutex       sync.RWMutex
-	globalChunkCache = NewBlockCache(128) // 128 MB maximum buffer size
+	locationCache      = make(map[locationCacheKey]*cachedLocation)
+	cacheMutex         sync.RWMutex
+	globalChunkCache   = NewBlockCache(128 * 1024 * 1024) // 128 MiB byte budget
+	globalChunkFlight  singleflight.Group
+	locationFlight     singleflight.Group
+	sessionSemMu       sync.Mutex
+	perSessionChunkSem = make(map[*tg.Client]chan struct{})
 
 	// globalPrefetchSem caps read-ahead requests across *all* concurrent streams.
 	// Without it every viewer independently keeps prefetchDepth chunks in flight,
@@ -85,7 +119,37 @@ var (
 	// the reader silently falls back to fetching on demand, which is exactly the
 	// behaviour before read-ahead existed.
 	globalPrefetchSem = make(chan struct{}, 32)
+
+	// globalChunkFetchSem hard-caps actual concurrent chunk RPCs inside
+	// globalChunkFlight.DoChan. Because singleflight fetches run with a detached
+	// context, a caller disconnecting can release globalPrefetchSem early; this
+	// semaphore ensures abandoned prefetches never exceed the Telegram RPC cap.
+	globalChunkFetchSem = make(chan struct{}, 32)
 )
+
+func getSessionChunkSem(api *tg.Client) chan struct{} {
+	if api == nil {
+		return nil
+	}
+	sessionSemMu.Lock()
+	defer sessionSemMu.Unlock()
+	sem, ok := perSessionChunkSem[api]
+	if !ok {
+		sem = make(chan struct{}, maxPerSessionChunkFetches)
+		perSessionChunkSem[api] = sem
+	}
+	return sem
+}
+
+func clearDownloaderSessionCaches() {
+	cacheMutex.Lock()
+	locationCache = make(map[locationCacheKey]*cachedLocation)
+	cacheMutex.Unlock()
+
+	sessionSemMu.Lock()
+	perSessionChunkSem = make(map[*tg.Client]chan struct{})
+	sessionSemMu.Unlock()
+}
 
 func init() {
 	// Dọn dẹp location cache expired mỗi 30 phút
@@ -110,6 +174,11 @@ type cachedLocation struct {
 	expiresAt time.Time
 }
 
+type streamTuner interface {
+	SetAdaptivePrefetch(enabled bool)
+	SetReadLimit(limit int64)
+}
+
 type tgFileReader struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -129,6 +198,10 @@ type tgFileReader struct {
 	prefetchInflight map[int64]chan struct{} // offset → channel closed when that fetch finishes
 	prefetchGen      uint64                  // bumped on Seek to discard in-flight results
 	prefetchDepth    int                     // how many chunks to keep in flight ahead of the cursor
+	adaptivePrefetch bool                    // ramp up prefetch depth on sequential reads
+	seqChunks        int                     // consecutive sequential chunks read since open/seek
+	lastChunkStart   int64                   // previous chunk start offset (-1 if none)
+	readLimit        int64                   // exclusive upper bound for prefetch (0 = full file)
 	prefetchMu       sync.Mutex
 	prefetchSem      chan struct{} // caps concurrent prefetch goroutines for this reader
 	locMu            sync.Mutex    // Protects loc and api updates during file reference refreshes
@@ -136,6 +209,47 @@ type tgFileReader struct {
 	// fetch performs the actual chunk download. Indirected so tests can run the
 	// caching/prefetch logic without touching the network.
 	fetch func(api *tg.Client, offset int64, limit int64) ([]byte, error)
+}
+
+func (r *tgFileReader) SetAdaptivePrefetch(enabled bool) {
+	r.prefetchMu.Lock()
+	r.adaptivePrefetch = enabled
+	if r.lastChunkStart == 0 && r.chunkData == nil {
+		r.lastChunkStart = -1
+	}
+	r.prefetchMu.Unlock()
+}
+
+func (r *tgFileReader) SetReadLimit(limit int64) {
+	r.prefetchMu.Lock()
+	r.readLimit = limit
+	r.prefetchMu.Unlock()
+}
+
+func (r *tgFileReader) effectivePrefetchDepth() int {
+	r.prefetchMu.Lock()
+	adaptive := r.adaptivePrefetch
+	seq := r.seqChunks
+	depth := r.prefetchDepth
+	r.prefetchMu.Unlock()
+
+	if !adaptive {
+		return depth
+	}
+	switch {
+	case seq <= 0:
+		if depth < 1 {
+			return depth
+		}
+		return 1
+	case seq == 1:
+		if depth < 2 {
+			return depth
+		}
+		return 2
+	default:
+		return depth
+	}
 }
 
 // pickDownloadAPI selects the session used for background prefetches.
@@ -158,6 +272,15 @@ func (r *tgFileReader) Read(p []byte) (int, error) {
 	// If we have no data or the current offset is outside our cached chunk, load it
 	if r.chunkData == nil || r.offset < r.chunkOffset || r.offset >= r.chunkOffset+int64(len(r.chunkData)) {
 		chunkStart := (r.offset / chunkSize) * chunkSize
+
+		r.prefetchMu.Lock()
+		if r.lastChunkStart >= 0 && chunkStart == r.lastChunkStart+chunkSize {
+			r.seqChunks++
+		} else {
+			r.seqChunks = 0
+		}
+		r.lastChunkStart = chunkStart
+		r.prefetchMu.Unlock()
 
 		// Kick off the read-ahead window BEFORE blocking on the current chunk, so the
 		// following chunks are already downloading in parallel while we wait for this one.
@@ -221,17 +344,55 @@ func (r *tgFileReader) getChunk(chunkStart int64, chunkSize int64) ([]byte, erro
 		return data, nil
 	}
 
-	data, err := r.fetch(r.api, chunkStart, chunkSize)
-	if err != nil {
-		return nil, err
-	}
-	globalChunkCache.Add(cacheKey, data)
-	return data, nil
+	return r.fetchChunkDedup(r.api, chunkStart, chunkSize)
 }
 
-// fillPrefetchWindow keeps up to prefetchDepth chunks after fromChunk in flight.
+// fetchChunkDedup coalesces concurrent fetches of the same (msgID, offset) across
+// all readers via globalChunkFlight so overlapping Range requests, rapid seeks, or
+// shared viewers trigger only one Telegram RPC. Each caller still honors its own
+// context cancellation.
+func (r *tgFileReader) fetchChunkDedup(api *tg.Client, offset int64, limit int64) ([]byte, error) {
+	cacheKey := fmt.Sprintf("%d_%d", r.msgID, offset)
+	if data, ok := globalChunkCache.Get(cacheKey); ok {
+		return data, nil
+	}
+
+	ch := globalChunkFlight.DoChan(cacheKey, func() (interface{}, error) {
+		if data, ok := globalChunkCache.Get(cacheKey); ok {
+			return data, nil
+		}
+		if sessSem := getSessionChunkSem(api); sessSem != nil {
+			sessSem <- struct{}{}
+			defer func() { <-sessSem }()
+		}
+		globalChunkFetchSem <- struct{}{}
+		defer func() { <-globalChunkFetchSem }()
+		if data, ok := globalChunkCache.Get(cacheKey); ok {
+			return data, nil
+		}
+		data, err := r.fetch(api, offset, limit)
+		if err != nil {
+			return nil, err
+		}
+		globalChunkCache.Add(cacheKey, data)
+		return data, nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
+	case <-r.ctx.Done():
+		return nil, r.ctx.Err()
+	}
+}
+
+// fillPrefetchWindow keeps up to effectivePrefetchDepth chunks after fromChunk in flight.
 func (r *tgFileReader) fillPrefetchWindow(fromChunk int64, chunkSize int64) {
-	for i := int64(1); i <= int64(r.prefetchDepth); i++ {
+	depth := r.effectivePrefetchDepth()
+	for i := int64(1); i <= int64(depth); i++ {
 		r.triggerPrefetch(fromChunk+i*chunkSize, chunkSize)
 	}
 }
@@ -240,7 +401,14 @@ func (r *tgFileReader) fillPrefetchWindow(fromChunk int64, chunkSize int64) {
 // different bot than the synchronous path. This spreads the Telegram rate-limit
 // across sessions without overwhelming a single DC.
 func (r *tgFileReader) triggerPrefetch(offset int64, limit int64) {
-	if offset >= r.size {
+	r.prefetchMu.Lock()
+	upperBound := r.size
+	if r.readLimit > 0 && r.readLimit < upperBound {
+		upperBound = r.readLimit
+	}
+	r.prefetchMu.Unlock()
+
+	if offset >= upperBound {
 		return
 	}
 
@@ -293,13 +461,10 @@ func (r *tgFileReader) triggerPrefetch(offset int64, limit int64) {
 		}()
 
 		// Use a different bot than the one used for the synchronous path
-		data, err := r.fetch(pickDownloadAPI(), offset, limit)
+		data, err := r.fetchChunkDedup(pickDownloadAPI(), offset, limit)
 		if err != nil {
 			return
 		}
-
-		// Store in global chunk cache
-		globalChunkCache.Add(cacheKey, data)
 
 		r.prefetchMu.Lock()
 		// Discard if the caller seeked away: the chunk stays in the global cache,
@@ -312,9 +477,26 @@ func (r *tgFileReader) triggerPrefetch(offset int64, limit int64) {
 }
 
 func (r *tgFileReader) fetchChunk(api *tg.Client, offset int64, limit int64) ([]byte, error) {
-	r.locMu.Lock()
-	loc := r.loc
-	r.locMu.Unlock()
+	// Detach from caller's request context so one client disconnecting does not
+	// abort a singleflight chunk shared with another active viewer.
+	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer fetchCancel()
+
+	var loc tg.InputFileLocationClass
+	if api == r.api {
+		r.locMu.Lock()
+		loc = r.loc
+		r.locMu.Unlock()
+	} else {
+		var errLoc error
+		loc, errLoc = getOrResolveLocation(fetchCtx, api, r.msgID, r.cfg, false)
+		if errLoc != nil || loc == nil {
+			api = r.api
+			r.locMu.Lock()
+			loc = r.loc
+			r.locMu.Unlock()
+		}
+	}
 
 	req := &tg.UploadGetFileRequest{
 		Precise:  true,
@@ -327,7 +509,7 @@ func (r *tgFileReader) fetchChunk(api *tg.Client, offset int64, limit int64) ([]
 	var err error
 	refreshed := false
 	for attempt := 0; attempt < 3; attempt++ {
-		res, err = api.UploadGetFile(r.ctx, req)
+		res, err = api.UploadGetFile(fetchCtx, req)
 		if err == nil {
 			// Check for incomplete reads (less bytes than requested limit and not EOF)
 			if fileObj, ok := res.(*tg.UploadFile); ok {
@@ -337,64 +519,62 @@ func (r *tgFileReader) fetchChunk(api *tg.Client, offset int64, limit int64) ([]
 					select {
 					case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
 						continue
-					case <-r.ctx.Done():
-						return nil, r.ctx.Err()
+					case <-fetchCtx.Done():
+						return nil, fetchCtx.Err()
 					}
 				}
 			}
 			break
 		}
-		if r.ctx.Err() != nil {
-			return nil, r.ctx.Err()
+		if fetchCtx.Err() != nil {
+			return nil, fetchCtx.Err()
 		}
 		errStr := err.Error()
 
-		if strings.Contains(errStr, "FILE_REFERENCE_EXPIRED") || strings.Contains(errStr, "FILEREF_INVALID") {
+		if isFileReferenceError(err) {
 			if refreshed {
 				// Already refreshed once in this fetchChunk call, don't loop infinitely
 				continue
 			}
 
-			r.locMu.Lock()
-			// If another thread (e.g. prefetch or main read) has already refreshed the location,
-			// req.Location would be different from the updated r.loc.
-			// In that case, we can just use the new r.loc and retry immediately.
-			if r.loc != req.Location {
-				req.Location = r.loc
+			if api == r.api {
+				r.locMu.Lock()
+				// If another thread (e.g. prefetch or main read) has already refreshed the location,
+				// req.Location would be different from the updated r.loc.
+				// In that case, we can just use the new r.loc and retry immediately.
+				if r.loc != req.Location {
+					req.Location = r.loc
+					r.locMu.Unlock()
+					refreshed = true
+					attempt-- // Do not consume a retry attempt
+					log.Printf("[downloader] Another thread refreshed location for msgID %d, retrying with new location...", r.msgID)
+					continue
+				}
 				r.locMu.Unlock()
-				refreshed = true
-				attempt-- // Do not consume a retry attempt
-				log.Printf("[downloader] Another thread refreshed location for msgID %d, retrying with new location...", r.msgID)
-				continue
 			}
-			r.locMu.Unlock()
 
 			log.Printf("[downloader] File reference expired/invalid for msgID %d, re-resolving...", r.msgID)
 
-			// Invalidate local and global cache
-			cacheMutex.Lock()
-			delete(locationCache, r.msgID)
-			cacheMutex.Unlock()
-
-			// Re-resolve
-			newLoc, errResolve := resolveMediaLocation(r.ctx, api, r.msgID, r.cfg)
-			if errResolve != nil && api != Client.API() {
-				newLoc, errResolve = resolveMediaLocation(r.ctx, Client.API(), r.msgID, r.cfg)
+			// Re-resolve specifically for this session; fallback to main Client only if bot fails,
+			// and switch api so the new file_reference is always paired with its owning session.
+			resolvedAPI := api
+			newLoc, errResolve := getOrResolveLocation(fetchCtx, api, r.msgID, r.cfg, true)
+			if errResolve != nil && Client != nil && api != Client.API() {
+				mainApi := Client.API()
+				if fallbackLoc, fallbackErr := getOrResolveLocation(fetchCtx, mainApi, r.msgID, r.cfg, true); fallbackErr == nil && fallbackLoc != nil {
+					resolvedAPI = mainApi
+					newLoc = fallbackLoc
+					errResolve = nil
+				}
 			}
 
 			if errResolve == nil && newLoc != nil {
-				r.locMu.Lock()
-				r.loc = newLoc
-				r.locMu.Unlock()
-
-				cacheMutex.Lock()
-				locationCache[r.msgID] = &cachedLocation{
-					loc:       newLoc,
-					api:       api,
-					expiresAt: time.Now().Add(1 * time.Hour),
+				if api == r.api && resolvedAPI == r.api {
+					r.locMu.Lock()
+					r.loc = newLoc
+					r.locMu.Unlock()
 				}
-				cacheMutex.Unlock()
-
+				api = resolvedAPI
 				req.Location = newLoc
 				refreshed = true
 				attempt-- // Do not consume a retry attempt
@@ -405,32 +585,36 @@ func (r *tgFileReader) fetchChunk(api *tg.Client, offset int64, limit int64) ([]
 			}
 		}
 
-		if strings.Contains(errStr, "FLOOD_WAIT") || strings.Contains(errStr, "TIMEOUT") || strings.Contains(errStr, "RPC_CALL_FAIL") {
+		if secs, isFlood := ParseFloodWait(err); isFlood || strings.Contains(errStr, "TIMEOUT") || strings.Contains(errStr, "RPC_CALL_FAIL") {
 			waitDuration := time.Duration(attempt+1) * 2 * time.Second
-			if secs, ok := ParseFloodWait(err); ok {
+			if isFlood {
 				// Take this session out of the rotation so other downloads stop
 				// picking it while it is rate-limited.
 				MarkBotCooldown(api, secs)
 				waitDuration = time.Duration(secs) * time.Second
 
 				// Waiting out a long flood would stall the stream. Retry immediately on
-				// another session instead; GetAPI skips the ones in cooldown.
+				// another session using that session's own resolved file_reference.
 				if next := GetAPI(); next != api {
-					api = next
-					waitDuration = 0
+					if nextLoc, errLoc := getOrResolveLocation(fetchCtx, next, r.msgID, r.cfg, false); errLoc == nil && nextLoc != nil {
+						api = next
+						req.Location = nextLoc
+						refreshed = false
+						waitDuration = 0
+					}
 				}
 			}
 			select {
 			case <-time.After(waitDuration):
 				continue
-			case <-r.ctx.Done():
-				return nil, r.ctx.Err()
+			case <-fetchCtx.Done():
+				return nil, fetchCtx.Err()
 			}
 		}
 		select {
 		case <-time.After(time.Duration(attempt+1) * time.Second):
-		case <-r.ctx.Done():
-			return nil, r.ctx.Err()
+		case <-fetchCtx.Done():
+			return nil, fetchCtx.Err()
 		}
 	}
 	if err != nil {
@@ -474,6 +658,8 @@ func (r *tgFileReader) Seek(offset int64, whence int) (int64, error) {
 		r.prefetchMu.Lock()
 		r.prefetchChunks = make(map[int64][]byte)
 		r.prefetchGen++
+		r.seqChunks = 0
+		r.lastChunkStart = -1
 		r.prefetchMu.Unlock()
 		r.chunkData = nil
 		r.chunkOffset = 0
@@ -481,36 +667,158 @@ func (r *tgFileReader) Seek(offset int64, whence int) (int64, error) {
 	return r.offset, nil
 }
 
+var mediaMimeByExt = map[string]string{
+	".mp4":  "video/mp4",
+	".m4v":  "video/mp4",
+	".mov":  "video/quicktime",
+	".webm": "video/webm",
+	".ogv":  "video/ogg",
+	".mkv":  "video/mp4",
+	".mp3":  "audio/mpeg",
+	".m4a":  "audio/mp4",
+	".m4b":  "audio/mp4",
+	".aac":  "audio/aac",
+	".ogg":  "audio/ogg",
+	".oga":  "audio/ogg",
+	".opus": "audio/opus",
+	".wav":  "audio/wav",
+	".flac": "audio/flac",
+	".pdf":  "application/pdf",
+	".epub": "application/epub+zip",
+	".webp": "image/webp",
+	".avif": "image/avif",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".gif":  "image/gif",
+	".svg":  "image/svg+xml",
+	".vtt":  "text/vtt; charset=utf-8",
+	".srt":  "text/plain; charset=utf-8",
+	".ass":  "text/plain; charset=utf-8",
+}
+
+// ResolveMediaMimeType determines the Content-Type to send for a stored file.
+// It falls back to a comprehensive extension map so http.ServeContent never
+// needs to read 512 bytes from Telegram just to sniff MIME types (important for HEAD).
+func ResolveMediaMimeType(filename string, storedMime *string) string {
+	lowerExt := strings.ToLower(filepath.Ext(filename))
+	if lowerExt == ".mkv" {
+		return "video/mp4"
+	}
+	if storedMime != nil && *storedMime != "" && *storedMime != "application/octet-stream" {
+		return *storedMime
+	}
+	if m, ok := mediaMimeByExt[lowerExt]; ok {
+		return m
+	}
+	return "application/octet-stream"
+}
+
+type headOnlySeeker struct {
+	size   int64
+	offset int64
+}
+
+func (h *headOnlySeeker) Read(_ []byte) (int, error) { return 0, io.EOF }
+
+func (h *headOnlySeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = h.offset + offset
+	case io.SeekEnd:
+		next = h.size + offset
+	default:
+		return 0, fmt.Errorf("invalid whence")
+	}
+	if next < 0 {
+		return 0, fmt.Errorf("negative position")
+	}
+	h.offset = next
+	return h.offset, nil
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	norm := strings.TrimPrefix(etag, "W/")
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" {
+			return true
+		}
+		if strings.TrimPrefix(p, "W/") == norm {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSingleFiniteRangeEnd parses single-range headers with a finite upper bound
+// (bytes=A-B or bytes=-N) so Telegram prefetching never reads past what the client asked for.
+func parseSingleFiniteRangeEnd(rangeHeader string, fileSize int64) (int64, bool) {
+	if fileSize <= 0 || rangeHeader == "" {
+		return 0, false
+	}
+	s := strings.TrimSpace(rangeHeader)
+	if !strings.HasPrefix(strings.ToLower(s), "bytes=") {
+		return 0, false
+	}
+	spec := strings.TrimSpace(s[len("bytes="):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, false
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, false
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+	if startStr == "" {
+		// Suffix range: bytes=-N -> reads up to EOF.
+		if endStr == "" {
+			return 0, false
+		}
+		if _, err := strconv.ParseInt(endStr, 10, 64); err != nil {
+			return 0, false
+		}
+		return fileSize, true
+	}
+	if endStr == "" {
+		// Open-ended range: bytes=A-
+		return 0, false
+	}
+	end, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || end < 0 {
+		return 0, false
+	}
+	limit := end + 1
+	if limit > fileSize {
+		limit = fileSize
+	}
+	return limit, true
+}
+
 func ServeTelegramFile(c *http.Request, w http.ResponseWriter, file database.File, cfg *config.Config) error {
 	ctx := c.Context()
 
-	reader, err := GetTelegramFileReader(ctx, file, cfg)
-	if err != nil {
-		return err
-	}
-
 	// Allow browser/player to seek and cache the stream
+	var msgID int
+	if file.MessageID != nil {
+		msgID = *file.MessageID
+	}
+	etag := fmt.Sprintf(`"tc-%d-%d-%d"`, file.ID, msgID, file.Size)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("ETag", etag)
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	// Set Content-Type if not already set
-	if w.Header().Get("Content-Type") == "" && file.MimeType != nil {
-		mime := *file.MimeType
-		// Fallback for common types if stored as octet-stream
-		lowerName := strings.ToLower(file.Filename)
-		if mime == "application/octet-stream" {
-			if strings.HasSuffix(lowerName, ".pdf") {
-				mime = "application/pdf"
-			} else if strings.HasSuffix(lowerName, ".epub") {
-				mime = "application/epub+zip"
-			}
-		}
-		// Special handling for MKV to ensure browser compatibility (especially Safari)
-		if strings.HasSuffix(lowerName, ".mkv") {
-			mime = "video/mp4"
-		}
-		w.Header().Set("Content-Type", mime)
+	// Set Content-Type if not already set (always set so http.ServeContent never sniffs via Read)
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", ResolveMediaMimeType(file.Filename, file.MimeType))
 	}
 
 	// Set Content-Disposition only if not already set (e.g., by router for attachment)
@@ -521,6 +829,32 @@ func ServeTelegramFile(c *http.Request, w http.ResponseWriter, file database.Fil
 		// We still provide the quoted filename for legacy browsers
 		safeName := strings.ReplaceAll(file.Filename, `"`, `\"`)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"; filename*=UTF-8''%s`, safeName, encodedName))
+	}
+
+	// Fast path 1: HEAD requests need metadata headers only — zero DB/Telegram I/O.
+	if c.Method == http.MethodHead {
+		http.ServeContent(w, c, file.Filename, file.CreatedAt, &headOnlySeeker{size: file.Size})
+		return nil
+	}
+
+	// Fast path 2: If-None-Match 304 — zero DB/Telegram I/O.
+	if etagMatches(c.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+
+	reader, err := GetTelegramFileReader(ctx, file, cfg)
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Del("ETag")
+		return err
+	}
+
+	if tuner, ok := reader.(streamTuner); ok {
+		tuner.SetAdaptivePrefetch(true)
+		if end, ok := parseSingleFiniteRangeEnd(c.Header.Get("Range"), file.Size); ok {
+			tuner.SetReadLimit(end)
+		}
 	}
 
 	defer reader.Close()
@@ -657,37 +991,86 @@ func resolveMediaLocation(ctx context.Context, targetApi *tg.Client, msgID int, 
 	return nil, fmt.Errorf("media type not supported for download: %T", msg.Media)
 }
 
+func getOrResolveLocation(ctx context.Context, api *tg.Client, msgID int, cfg *config.Config, forceRefresh bool) (tg.InputFileLocationClass, error) {
+	k := locationCacheKey{api: api, msgID: msgID}
+	if !forceRefresh {
+		cacheMutex.RLock()
+		cached, ok := locationCache[k]
+		cacheMutex.RUnlock()
+		if ok && time.Now().Before(cached.expiresAt) {
+			return cached.loc, nil
+		}
+	} else {
+		cacheMutex.Lock()
+		delete(locationCache, k)
+		cacheMutex.Unlock()
+
+		loc, err := resolveMediaLocation(ctx, api, msgID, cfg)
+		if err != nil {
+			return nil, err
+		}
+		cacheMutex.Lock()
+		locationCache[k] = &cachedLocation{
+			loc:       loc,
+			api:       api,
+			expiresAt: time.Now().Add(1 * time.Hour),
+		}
+		cacheMutex.Unlock()
+		return loc, nil
+	}
+
+	flightKey := fmt.Sprintf("%p_%d", api, msgID)
+	ch := locationFlight.DoChan(flightKey, func() (interface{}, error) {
+		cacheMutex.RLock()
+		if cached, ok := locationCache[k]; ok && time.Now().Before(cached.expiresAt) {
+			cacheMutex.RUnlock()
+			return cached, nil
+		}
+		cacheMutex.RUnlock()
+
+		resolveCtx, resolveCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer resolveCancel()
+
+		loc, err := resolveMediaLocation(resolveCtx, api, msgID, cfg)
+		if err != nil {
+			return nil, err
+		}
+
+		entry := &cachedLocation{
+			loc:       loc,
+			api:       api,
+			expiresAt: time.Now().Add(1 * time.Hour),
+		}
+		cacheMutex.Lock()
+		locationCache[k] = entry
+		cacheMutex.Unlock()
+		return entry, nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*cachedLocation).loc, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 var getSinglePartReader = func(ctx context.Context, msgID int, size int64, cfg *config.Config) (io.ReadSeekCloser, error) {
 	ctx, cancel := context.WithCancel(ctx)
 
-	// Check cache first
-	cacheMutex.RLock()
-	cached, ok := locationCache[msgID]
-	cacheMutex.RUnlock()
-
-	if ok && time.Now().Before(cached.expiresAt) {
-		return newTGFileReader(ctx, cancel, cached.api, cached.loc, size, msgID, cfg), nil
-	}
-
-	// Helper function to resolve media from a specific API client
-	resolve := func(targetApi *tg.Client) (tg.InputFileLocationClass, error) {
-		return resolveMediaLocation(ctx, targetApi, msgID, cfg)
-	}
-
 	api := GetAPI()
-	loc, err := resolve(api)
+	loc, err := getOrResolveLocation(ctx, api, msgID, cfg, false)
 
-	// Fallback to main client if the selected bot failed to find the message/media
-	if err != nil && api != Client.API() {
-		// Only retry for specific "not found" or "no media" errors which usually indicate permission issues in bot pool
-		errStr := err.Error()
-		if strings.Contains(errStr, "not found") || strings.Contains(errStr, "no media") {
-			mainApi := Client.API()
-			if locRetry, errRetry := resolve(mainApi); errRetry == nil {
-				api = mainApi
-				loc = locRetry
-				err = nil
-			}
+	// Fallback to main client if the selected bot failed to resolve the message/media
+	if err != nil && ctx.Err() == nil && Client != nil && api != Client.API() {
+		mainApi := Client.API()
+		if locRetry, errRetry := getOrResolveLocation(ctx, mainApi, msgID, cfg, false); errRetry == nil && locRetry != nil {
+			api = mainApi
+			loc = locRetry
+			err = nil
 		}
 	}
 
@@ -695,15 +1078,6 @@ var getSinglePartReader = func(ctx context.Context, msgID int, size int64, cfg *
 		cancel()
 		return nil, err
 	}
-
-	// Cache the location AND the API client for 1 hour
-	cacheMutex.Lock()
-	locationCache[msgID] = &cachedLocation{
-		loc:       loc,
-		api:       api,
-		expiresAt: time.Now().Add(1 * time.Hour),
-	}
-	cacheMutex.Unlock()
 
 	return newTGFileReader(ctx, cancel, api, loc, size, msgID, cfg), nil
 }
@@ -724,6 +1098,7 @@ func newTGFileReader(ctx context.Context, cancel context.CancelFunc, api *tg.Cli
 		prefetchChunks:   make(map[int64][]byte),
 		prefetchInflight: make(map[int64]chan struct{}),
 		prefetchDepth:    depth,
+		lastChunkStart:   -1,
 		prefetchSem:      make(chan struct{}, depth),
 	}
 	r.fetch = r.fetchChunk
@@ -738,6 +1113,9 @@ type multiPartReader struct {
 	offset int64
 	cfg    *config.Config
 
+	adaptivePrefetch bool
+	readLimit        int64
+
 	currentReader        io.ReadSeekCloser
 	currentIndex         int
 	currentPartRemaining int64 // bytes left in current part before EOF
@@ -747,6 +1125,40 @@ type multiPartReader struct {
 	nextReader      io.ReadSeekCloser
 	nextPartIndex   int
 	nextInitialized bool
+}
+
+func (r *multiPartReader) SetAdaptivePrefetch(enabled bool) {
+	r.mu.Lock()
+	r.adaptivePrefetch = enabled
+	cur := r.currentReader
+	r.mu.Unlock()
+	if tuner, ok := cur.(streamTuner); ok {
+		tuner.SetAdaptivePrefetch(enabled)
+	}
+}
+
+func (r *multiPartReader) SetReadLimit(limit int64) {
+	r.mu.Lock()
+	r.readLimit = limit
+	r.mu.Unlock()
+}
+
+func (r *multiPartReader) tuneChildReader(reader io.ReadSeekCloser, partStart int64, partSize int64) {
+	tuner, ok := reader.(streamTuner)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	adaptive := r.adaptivePrefetch
+	limit := r.readLimit
+	r.mu.Unlock()
+	tuner.SetAdaptivePrefetch(adaptive)
+	if limit > 0 {
+		rel := limit - partStart
+		if rel > 0 && rel < partSize {
+			tuner.SetReadLimit(rel)
+		}
+	}
 }
 
 func (r *multiPartReader) Close() error {
@@ -802,6 +1214,7 @@ func (r *multiPartReader) Read(p []byte) (int, error) {
 						if err != nil {
 							return 0, err
 						}
+						r.tuneChildReader(reader, partStart, part.Size)
 						relOffset := r.offset - partStart
 						if relOffset > 0 {
 							if _, err = reader.Seek(relOffset, io.SeekStart); err != nil {
@@ -833,7 +1246,14 @@ func (r *multiPartReader) Read(p []byte) (int, error) {
 			nextIdx := r.currentIndex + 1
 
 			r.mu.Lock()
-			shouldPrefetch := !r.nextInitialized && r.currentPartRemaining <= prefetchThreshold && nextIdx < len(r.parts)
+			nextPartStart := int64(0)
+			if nextIdx < len(r.parts) {
+				for j := 0; j < nextIdx; j++ {
+					nextPartStart += r.parts[j].Size
+				}
+			}
+			withinReadLimit := !(r.readLimit > 0 && r.readLimit <= nextPartStart)
+			shouldPrefetch := !r.nextInitialized && r.currentPartRemaining <= prefetchThreshold && nextIdx < len(r.parts) && withinReadLimit
 			if shouldPrefetch {
 				r.nextInitialized = true
 				r.nextPartIndex = nextIdx
@@ -863,6 +1283,18 @@ func (r *multiPartReader) Read(p []byte) (int, error) {
 					}
 
 					if err == nil {
+						if tuner, ok := reader.(streamTuner); ok {
+							tuner.SetAdaptivePrefetch(r.adaptivePrefetch)
+							if r.readLimit > 0 {
+								rel := r.readLimit - nextPartStart
+								if rel > 0 && rel < nextPart.Size {
+									tuner.SetReadLimit(rel)
+								}
+							}
+						}
+						if tr, ok := reader.(*tgFileReader); ok {
+							tr.triggerPrefetch(0, 1024*1024)
+						}
 						r.nextReader = reader
 					} else {
 						// Allow retry on error

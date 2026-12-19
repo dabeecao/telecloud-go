@@ -4,6 +4,7 @@ import (
 	"html/template"
 	"io/fs"
 	"net/http"
+	"strings"
 	"telecloud/config"
 	"telecloud/s3"
 	"telecloud/webdav"
@@ -23,10 +24,16 @@ func SetupRouter(cfg *config.Config, contentFS fs.FS, startTG func(cfg *config.C
 	if err == nil {
 		staticGroup := r.Group("/static")
 		staticGroup.Use(func(c *gin.Context) {
-			// Cache-Control: max-age=31536000 (1 year) for static assets.
-			// Because assets are versioned using query params (?v=...) or chunk hashes,
-			// it is safe to cache them aggressively and avoid unnecessary 304 network roundtrips.
-			c.Header("Cache-Control", "public, max-age=31536000, immutable")
+			p := c.Request.URL.Path
+			// Only truly content-hashed chunks and static fonts are immutable for 1 year.
+			// Entry CSS/JS/themes/locales use must-revalidate so rebuilds never serve stale assets.
+			if strings.HasPrefix(p, "/static/js/chunk-") ||
+				strings.HasPrefix(p, "/static/fonts/") ||
+				strings.HasPrefix(p, "/static/webfonts/") {
+				c.Header("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				c.Header("Cache-Control", "public, max-age=3600, must-revalidate")
+			}
 			c.Next()
 		})
 		staticGroup.StaticFS("", http.FS(staticFS))
@@ -92,14 +99,18 @@ func SetupRouter(cfg *config.Config, contentFS fs.FS, startTG func(cfg *config.C
 	r.GET("/s/:token", h.handleGetSharedFile)
 	r.GET("/s/:token/api/files", h.handleGetSharedFolderFiles)
 	r.GET("/s/:token/stream", h.handleStreamSharedFile)
+	r.HEAD("/s/:token/stream", h.handleStreamSharedFile)
 	r.GET("/s/:token/stream/:filename", h.handleStreamSharedFile)
 	r.POST("/s/:token/dl", h.handleDownloadSharedFile)
 	r.GET("/s/:token/thumb", h.handleGetSharedThumb)
+	r.HEAD("/s/:token/thumb", h.handleGetSharedThumb)
 	r.POST("/s/:token/verify", h.handleVerifySharePassword)
 	r.GET("/s/:token/file/:id/stream", h.handleStreamSharedFileInFolder)
+	r.HEAD("/s/:token/file/:id/stream", h.handleStreamSharedFileInFolder)
 	r.GET("/s/:token/file/:id/stream/:filename", h.handleStreamSharedFileInFolder)
 	r.GET("/s/:token/file/:id/dl", h.handleDownloadSharedFileInFolder)
 	r.GET("/s/:token/file/:id/thumb", h.handleGetSharedFileThumbInFolder)
+	r.HEAD("/s/:token/file/:id/thumb", h.handleGetSharedFileThumbInFolder)
 	r.GET("/s/:token/cbz/list", h.handleGetSharedComicPages)
 	r.GET("/s/:token/cbz/page", h.handleGetSharedComicPage)
 	r.HEAD("/s/:token/cbz/page", h.handleGetSharedComicPage)
@@ -161,6 +172,7 @@ func SetupRouter(cfg *config.Config, contentFS fs.FS, startTG func(cfg *config.C
 
 		// Files & Folders
 		api.GET("/files", h.handleGetFiles)
+		api.GET("/files/search", h.handleSearchFiles)
 		api.GET("/files/:id", h.handleGetFile)
 		api.POST("/folders", h.handlePostFolders)
 		api.POST("/upload", h.handlePostUpload)
@@ -179,8 +191,10 @@ func SetupRouter(cfg *config.Config, contentFS fs.FS, startTG func(cfg *config.C
 		api.POST("/files/:id/share", h.handleShareFile)
 		api.DELETE("/files/:id/share", h.handleRevokeShare)
 		api.GET("/files/:id/thumb", h.handleGetThumb)
+		api.HEAD("/files/:id/thumb", h.handleGetThumb)
 		api.POST("/files/:id/regenerate-thumb", h.handleRegenerateThumb)
 		api.GET("/files/:id/stream", h.handleStreamFile)
+		api.HEAD("/files/:id/stream", h.handleStreamFile)
 		api.GET("/files/:id/stream/:filename", h.handleStreamFile)
 		api.GET("/files/:id/cbz/list", h.handleGetComicPages)
 		api.GET("/files/:id/cbz/page", h.handleGetComicPage)

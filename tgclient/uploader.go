@@ -1160,6 +1160,10 @@ func ProcessRemoteUpload(ctx context.Context, url, path, taskID string, cfg *con
 	var remoteParts []remotePart
 
 	for {
+		partLimit := cfg.MaxPartSize
+		if size <= 0 && partLimit > 1 && partLimit%(512*1024) == 0 {
+			partLimit = cfg.MaxPartSize - 1
+		}
 		partFilename := uniqueFilename
 		if size > cfg.MaxPartSize || size == -1 {
 			partFilename = fmt.Sprintf("%s.part%d", uniqueFilename, partIndex+1)
@@ -1212,13 +1216,19 @@ func ProcessRemoteUpload(ctx context.Context, url, path, taskID string, cfg *con
 				}
 			}
 
-			// Wrap current stream part
-			pr := &utils.CountingReader{R: io.LimitReader(bodyReader, cfg.MaxPartSize)}
+			// Wrap current stream part. For unknown-length streams, avoid capping at an
+			// exact 512 KiB multiple so gotd/td's streamed upload finishes on a short part
+			// with the real file_total_parts value.
+			pr := &utils.CountingReader{R: io.LimitReader(bodyReader, partLimit)}
 			currentApi := GetAPI()
 
-			curPartSize := cfg.MaxPartSize
-			if size > 0 && size-totalUploaded < cfg.MaxPartSize {
+			curPartSize := partLimit
+			if size > 0 && size-totalUploaded < partLimit {
 				curPartSize = size - totalUploaded
+			}
+			uploadSize := int64(-1)
+			if size > 0 {
+				uploadSize = curPartSize
 			}
 
 			up := uploader.NewUploader(currentApi).
@@ -1226,7 +1236,7 @@ func ProcessRemoteUpload(ctx context.Context, url, path, taskID string, cfg *con
 				WithProgress(uploadProgress{taskID: taskID, totalSize: size, previousSize: totalUploaded, owner: owner}).
 				WithThreads(adaptiveThreads(curPartSize, cfg))
 
-			msgID, uploadErr = uploadFilePart(ctx, currentApi, up, pr, partFilename, uniqueFilename, cfg, -1)
+			msgID, uploadErr = uploadFilePart(ctx, currentApi, up, pr, partFilename, uniqueFilename, cfg, uploadSize)
 
 			if uploadErr == nil {
 				// Successfully uploaded this part
@@ -1259,7 +1269,7 @@ func ProcessRemoteUpload(ctx context.Context, url, path, taskID string, cfg *con
 		if size > 0 && totalUploaded >= size {
 			break
 		}
-		if size <= 0 && lastPartSize < cfg.MaxPartSize {
+		if size <= 0 && lastPartSize < partLimit {
 			break
 		}
 	}
@@ -1619,7 +1629,7 @@ func uploadFilePart(ctx context.Context, api *tg.Client, up *uploader.Uploader, 
 		displayInfo = filename
 	}
 
-	finalCaption := "<b>📄 File:</b> " + displayInfo + "\n\n<b>🚀 Powered by TeleCloud Go</b>\n<i>Unlimited Cloud Storage via Telegram</i>\n\n🔗 <a href=\"https://github.com/dabeecao/telecloud-go\">GitHub Repository</a>"
+	finalCaption := buildTelegramFileCaption(displayInfo)
 
 	docBuilder := message.UploadedDocument(file, html.String(nil, finalCaption)).
 		Filename(filename).
@@ -1633,22 +1643,7 @@ func uploadFilePart(ctx context.Context, api *tg.Client, up *uploader.Uploader, 
 		return 0, err
 	}
 
-	var msgID int
-	if updReq, ok := res.(*tg.Updates); ok {
-		for _, u := range updReq.Updates {
-			if m, ok := u.(*tg.UpdateNewMessage); ok {
-				if msg, ok := m.Message.(*tg.Message); ok {
-					msgID = msg.ID
-					break
-				}
-			} else if m, ok := u.(*tg.UpdateNewChannelMessage); ok {
-				if msg, ok := m.Message.(*tg.Message); ok {
-					msgID = msg.ID
-					break
-				}
-			}
-		}
-	}
+	msgID := extractSentMessageID(res)
 	if msgID <= 0 {
 		return 0, fmt.Errorf("could not get message ID")
 	}
@@ -1811,6 +1806,10 @@ func ProcessRemoteUploadSync(ctx context.Context, url, path, taskID string, cfg 
 	var remoteParts []remotePart
 
 	for {
+		partLimit := cfg.MaxPartSize
+		if size <= 0 && partLimit > 1 && partLimit%(512*1024) == 0 {
+			partLimit = cfg.MaxPartSize - 1
+		}
 		partFilename := uniqueFilename
 		if size > cfg.MaxPartSize || size == -1 {
 			partFilename = fmt.Sprintf("%s.part%d", uniqueFilename, partIndex+1)
@@ -1864,13 +1863,19 @@ func ProcessRemoteUploadSync(ctx context.Context, url, path, taskID string, cfg 
 				}
 			}
 
-			// Wrap current stream part
-			pr := &utils.CountingReader{R: io.LimitReader(bodyReader, cfg.MaxPartSize)}
+			// Wrap current stream part. For unknown-length streams, avoid capping at an
+			// exact 512 KiB multiple so gotd/td's streamed upload finishes on a short part
+			// with the real file_total_parts value.
+			pr := &utils.CountingReader{R: io.LimitReader(bodyReader, partLimit)}
 			currentApi := GetAPI()
 
-			curPartSize := cfg.MaxPartSize
-			if size > 0 && size-totalUploaded < cfg.MaxPartSize {
+			curPartSize := partLimit
+			if size > 0 && size-totalUploaded < partLimit {
 				curPartSize = size - totalUploaded
+			}
+			uploadSize := int64(-1)
+			if size > 0 {
+				uploadSize = curPartSize
 			}
 
 			up := uploader.NewUploader(currentApi).
@@ -1878,7 +1883,7 @@ func ProcessRemoteUploadSync(ctx context.Context, url, path, taskID string, cfg 
 				WithProgress(uploadProgress{taskID: taskID, totalSize: size, previousSize: totalUploaded, owner: owner}).
 				WithThreads(adaptiveThreads(curPartSize, cfg))
 
-			msgID, uploadErr = uploadFilePart(ctx, currentApi, up, pr, partFilename, uniqueFilename, cfg, -1)
+			msgID, uploadErr = uploadFilePart(ctx, currentApi, up, pr, partFilename, uniqueFilename, cfg, uploadSize)
 
 			if uploadErr == nil {
 				// Successfully uploaded this part
@@ -1910,7 +1915,7 @@ func ProcessRemoteUploadSync(ctx context.Context, url, path, taskID string, cfg 
 		if size > 0 && totalUploaded >= size {
 			break
 		}
-		if size <= 0 && lastPartSize < cfg.MaxPartSize {
+		if size <= 0 && lastPartSize < partLimit {
 			break
 		}
 	}
@@ -2063,22 +2068,28 @@ func ResolveTelegramPeer(ctx context.Context, api *tg.Client, username string, c
 	}
 
 	// For private channel: channelID
-	// Try obtaining the channel access hash via ChannelsGetChannels
+	// Try obtaining the channel access hash via ChannelsGetChannels, then fallback
+	// to messages.getDialogs (userbots require a real access_hash for channels).
 	res, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
 		&tg.InputChannel{ChannelID: channelID},
 	})
-	if err != nil {
-		return nil, fmt.Errorf("get channel failed (must be a member of the private channel/group): %w", err)
+	if err == nil {
+		chats := res.GetChats()
+		if len(chats) > 0 {
+			if c, ok := chats[0].(*tg.Channel); ok && c.AccessHash != 0 {
+				return &tg.InputPeerChannel{
+					ChannelID:  c.ID,
+					AccessHash: c.AccessHash,
+				}, nil
+			}
+		}
 	}
 
-	chats := res.GetChats()
-	if len(chats) > 0 {
-		if c, ok := chats[0].(*tg.Channel); ok {
-			return &tg.InputPeerChannel{
-				ChannelID:  c.ID,
-				AccessHash: c.AccessHash,
-			}, nil
-		}
+	if dialogPeer, errDialog := resolvePeerFromDialogs(ctx, api, channelID, 0); errDialog == nil {
+		return dialogPeer, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get channel failed (must be a member of the private channel/group): %w", err)
 	}
 
 	return nil, fmt.Errorf("private channel ID %d not found in userbot session chats", channelID)
@@ -2272,7 +2283,7 @@ func ExtractTelegramMediaInfo(msg *tg.Message) (*TelegramMediaInfo, error) {
 	}
 }
 
-func downloadTelegramFileToFile(ctx context.Context, api *tg.Client, loc tg.InputFileLocationClass, fileSize int64, tempFile *os.File, updateProgress func(downloaded int64, statusMsg string)) error {
+func downloadTelegramFileToFile(ctx context.Context, api *tg.Client, loc tg.InputFileLocationClass, fileSize int64, tempFile *os.File, refreshLoc func(context.Context) (tg.InputFileLocationClass, error), updateProgress func(downloaded int64, statusMsg string)) error {
 	const chunkSize = int64(1024 * 1024) // 1 MB chunks
 	var offset int64 = 0
 
@@ -2297,6 +2308,7 @@ func downloadTelegramFileToFile(ctx context.Context, api *tg.Client, loc tg.Inpu
 
 		var res tg.UploadFileClass
 		var err error
+		refreshed := false
 		for attempt := 0; attempt < 3; attempt++ {
 			if updateProgress != nil {
 				if attempt > 0 {
@@ -2315,17 +2327,19 @@ func downloadTelegramFileToFile(ctx context.Context, api *tg.Client, loc tg.Inpu
 				break
 			}
 
-			// Extract wait time from FLOOD_WAIT if possible
-			errStr := err.Error()
-			if strings.Contains(errStr, "FLOOD_WAIT") {
-				waitSec := 2
-				parts := strings.Split(errStr, "_")
-				if len(parts) > 1 {
-					if sec, errSec := strconv.Atoi(parts[len(parts)-1]); errSec == nil {
-						waitSec = sec
-					}
+			if isFileReferenceError(err) && refreshLoc != nil && !refreshed {
+				if newLoc, rErr := refreshLoc(ctx); rErr == nil && newLoc != nil {
+					loc = newLoc
+					req.Location = newLoc
+					refreshed = true
+					attempt-- // Do not consume a retry attempt
+					continue
 				}
+			}
 
+			// Extract wait time from FLOOD_WAIT / FLOOD_PREMIUM_WAIT
+			if waitSec, ok := ParseFloodWait(err); ok {
+				MarkBotCooldown(api, waitSec)
 				if updateProgress != nil {
 					updateProgress(offset, fmt.Sprintf("flood_wait_retry_in|seconds=%d", waitSec))
 				}
@@ -2468,7 +2482,18 @@ func ProcessTelegramLinkUpload(ctx context.Context, tgLink, path, taskID string,
 	}
 
 	// 6. Download to temp file
-	downloadErr := downloadTelegramFileToFile(ctx, api, loc, size, out, func(downloaded int64, statusMsg string) {
+	refreshLoc := func(rctx context.Context) (tg.InputFileLocationClass, error) {
+		refreshedMsg, err := FetchTelegramMessage(rctx, api, peer, msgID)
+		if err != nil {
+			return nil, err
+		}
+		info, err := ExtractTelegramMediaInfo(refreshedMsg)
+		if err != nil {
+			return nil, err
+		}
+		return info.Location, nil
+	}
+	downloadErr := downloadTelegramFileToFile(ctx, api, loc, size, out, refreshLoc, func(downloaded int64, statusMsg string) {
 		percent := int((float64(downloaded) / float64(size)) * 100)
 		if percent > 100 {
 			percent = 100

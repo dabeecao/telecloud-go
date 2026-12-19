@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"strings"
 	"telecloud/config"
@@ -72,8 +73,10 @@ func PerformRestore(cfg *config.Config, uploadedPath string) error {
 		thumbsFound := false
 
 		for _, file := range archive.File {
+			zipName := strings.ReplaceAll(file.Name, "\\", "/")
+
 			// 1. Extract database.db (only used/required if IsSQLite)
-			if file.Name == "database.db" || strings.HasSuffix(file.Name, "/database.db") {
+			if zipName == "database.db" || strings.HasSuffix(zipName, "/database.db") {
 				if database.IsSQLite() {
 					dstFile, err := os.Create(tempDBPath)
 					if err != nil {
@@ -95,7 +98,7 @@ func PerformRestore(cfg *config.Config, uploadedPath string) error {
 			}
 
 			// 2. Extract master.key
-			if file.Name == "master.key" || strings.HasSuffix(file.Name, "/master.key") {
+			if zipName == "master.key" || strings.HasSuffix(zipName, "/master.key") {
 				dstFile, err := os.Create(tempKeyPath)
 				if err != nil {
 					return fmt.Errorf("failed to create temp key file: %w", err)
@@ -115,10 +118,21 @@ func PerformRestore(cfg *config.Config, uploadedPath string) error {
 			}
 
 			// 3. Extract thumbnails
-			if strings.HasPrefix(file.Name, "thumbnails/") {
-				relPath := strings.TrimPrefix(file.Name, "thumbnails/")
-				if relPath != "" {
-					destPath := filepath.Join(cfg.ThumbsDir, relPath)
+			if strings.HasPrefix(zipName, "thumbnails/") {
+				relPath := strings.TrimPrefix(zipName, "thumbnails/")
+				if relPath != "" && !strings.HasSuffix(relPath, "/") && !file.FileInfo().IsDir() {
+					cleanRel := posixpath.Clean(relPath)
+					if cleanRel == "." {
+						continue
+					}
+					if cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+						return fmt.Errorf("invalid thumbnail path in backup: %s", file.Name)
+					}
+					thumbsRoot := filepath.Clean(cfg.ThumbsDir)
+					destPath := filepath.Join(thumbsRoot, filepath.FromSlash(cleanRel))
+					if !strings.HasPrefix(destPath, thumbsRoot+string(os.PathSeparator)) {
+						return fmt.Errorf("invalid thumbnail path in backup: %s", file.Name)
+					}
 					// Ensure parent directory exists
 					os.MkdirAll(filepath.Dir(destPath), 0755)
 

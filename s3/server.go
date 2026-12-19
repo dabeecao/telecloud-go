@@ -62,12 +62,12 @@ func NewHandler(cfg *config.Config) http.Handler {
 			} else {
 				var child struct {
 					Username  string  `db:"username"`
-					Enabled   int     `db:"s3_enabled"`
+					Enabled   bool    `db:"s3_enabled"`
 					SecretKey *string `db:"s3_secret_key"`
 				}
 				err := database.RODB.Get(&child, "SELECT username, s3_enabled, s3_secret_key FROM child_accounts WHERE s3_access_key = ?", accessKey)
 				if err == nil && child.Username != "" {
-					if child.Enabled == 0 {
+					if !child.Enabled {
 						http.Error(w, "S3 API disabled", http.StatusForbidden)
 						return
 					}

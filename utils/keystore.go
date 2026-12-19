@@ -88,6 +88,42 @@ func GetMasterKeyFilePath() string {
 	return resolvedKeyPath
 }
 
+func loadOrCreateMasterKeyFile(keyFile string) ([]byte, error) {
+	data, err := os.ReadFile(keyFile)
+	if err == nil {
+		key, decErr := decodeKey(strings.TrimSpace(string(data)))
+		if decErr != nil {
+			return nil, fmt.Errorf("existing master key file %s is invalid (refusing to overwrite): %w", keyFile, decErr)
+		}
+		return key, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("failed to read existing master key file %s (refusing to overwrite): %w", keyFile, err)
+	}
+
+	// File does not exist yet. Generate a secure 32-byte key!
+	newKeyBytes := make([]byte, keyByteLen)
+	if _, err := io.ReadFull(rand.Reader, newKeyBytes); err != nil {
+		return nil, fmt.Errorf("failed to generate secure master key: %w", err)
+	}
+
+	// Encode as 64-char hex
+	newKeyHex := hex.EncodeToString(newKeyBytes)
+
+	// Ensure target directory exists before writing
+	if err := os.MkdirAll(filepath.Dir(keyFile), 0755); err != nil {
+		return nil, fmt.Errorf("failed to create directory for master key file: %w", err)
+	}
+
+	// Save to file with restrictive permissions (0600)
+	if err := os.WriteFile(keyFile, []byte(newKeyHex), 0600); err != nil {
+		return nil, fmt.Errorf("failed to save generated master key to %s: %w", keyFile, err)
+	}
+
+	log.Printf("[MasterKey] Auto-generated secure master key and saved to %s", keyFile)
+	return newKeyBytes, nil
+}
+
 // LoadMasterKey reads the TELECLOUD_MASTER_KEY env var and caches the decoded bytes.
 // If the env var is not set, it attempts to load a cached key from a master.key file
 // in the same directory as the database, or in the /app/data directory, or in the
@@ -99,40 +135,12 @@ func LoadMasterKey() ([]byte, error) {
 		if raw == "" {
 			// No env variable set. Determine the best location for a persistent key file.
 			keyFile := GetMasterKeyFilePath()
-
-			// Try to read key from the file
-			if data, err := os.ReadFile(keyFile); err == nil {
-				keyStr := strings.TrimSpace(string(data))
-				if key, err := decodeKey(keyStr); err == nil {
-					masterKey = key
-					return
-				}
-			}
-
-			// File does not exist or is invalid. Generate a secure 32-byte key!
-			newKeyBytes := make([]byte, keyByteLen)
-			if _, err := io.ReadFull(rand.Reader, newKeyBytes); err != nil {
-				masterKeyErr = fmt.Errorf("failed to generate secure master key: %w", err)
+			key, err := loadOrCreateMasterKeyFile(keyFile)
+			if err != nil {
+				masterKeyErr = err
 				return
 			}
-
-			// Encode as 64-char hex
-			newKeyHex := hex.EncodeToString(newKeyBytes)
-
-			// Ensure target directory exists before writing
-			if err := os.MkdirAll(filepath.Dir(keyFile), 0755); err != nil {
-				masterKeyErr = fmt.Errorf("failed to create directory for master key file: %w", err)
-				return
-			}
-
-			// Save to file with restrictive permissions (0600)
-			if err := os.WriteFile(keyFile, []byte(newKeyHex), 0600); err != nil {
-				masterKeyErr = fmt.Errorf("failed to save generated master key to %s: %w", keyFile, err)
-				return
-			}
-
-			log.Printf("[MasterKey] Auto-generated secure master key and saved to %s", keyFile)
-			masterKey = newKeyBytes
+			masterKey = key
 			return
 		}
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -52,39 +53,36 @@ func (h *Handler) handleGetIndex(c *gin.Context) {
 	webdavEnabled := database.GetSetting("webdav_enabled") == "true"
 	webdavUser := database.GetSetting("admin_username")
 	uploadAPIEnabled := database.GetSetting("upload_api_enabled") == "true"
-	uploadAPIKey := database.GetSetting("upload_api_key")
 	isAdmin := sessionUsername == webdavUser
+
+	var uploadAPIKey string
+	if isAdmin {
+		uploadAPIKey = database.GetSetting("upload_api_key")
+	}
 
 	globalWebdavEnabled := database.GetSetting("webdav_enabled") == "true"
 	globalUploadAPIEnabled := database.GetSetting("upload_api_enabled") == "true"
 
 	if !isAdmin {
 		var userStatus struct {
-			WebDAVEnabled int `db:"webdav_enabled"`
-			APIEnabled    int `db:"api_enabled"`
+			WebDAVEnabled bool `db:"webdav_enabled"`
+			APIEnabled    bool `db:"api_enabled"`
 		}
 		err := database.RODB.Get(&userStatus, "SELECT webdav_enabled, api_enabled FROM child_accounts WHERE username = ?", sessionUsername)
 		if err == nil {
-			webdavEnabled = (globalWebdavEnabled && userStatus.WebDAVEnabled == 1)
-			uploadAPIEnabled = (globalUploadAPIEnabled && userStatus.APIEnabled == 1)
+			webdavEnabled = (globalWebdavEnabled && userStatus.WebDAVEnabled)
+			uploadAPIEnabled = (globalUploadAPIEnabled && userStatus.APIEnabled)
 		}
 		webdavUser = sessionUsername
 	}
 
 	var forcePasswordChange bool
 	if !isAdmin {
-		var fc int
-		database.RODB.Get(&fc, "SELECT force_password_change FROM child_accounts WHERE username = ?", sessionUsername)
-		forcePasswordChange = fc == 1
+		database.RODB.Get(&forcePasswordChange, "SELECT force_password_change FROM child_accounts WHERE username = ?", sessionUsername)
 	}
 
 	var userStorageUsed int64
-	if isAdmin {
-		database.RODB.Get(&userStorageUsed, "SELECT COALESCE(SUM(size), 0) FROM files WHERE is_folder = FALSE AND message_id IS NOT NULL AND deleted_at IS NULL")
-	} else {
-		prefix := "/" + sessionUsername
-		database.RODB.Get(&userStorageUsed, "SELECT COALESCE(SUM(size), 0) FROM files WHERE (path = ? OR path LIKE ?) AND is_folder = FALSE AND message_id IS NOT NULL AND deleted_at IS NULL", prefix, prefix+"/%")
-	}
+	database.RODB.Get(&userStorageUsed, "SELECT COALESCE(SUM(size), 0) FROM files WHERE owner = ? AND is_folder = FALSE AND message_id IS NOT NULL AND deleted_at IS NULL", sessionUsername)
 
 	// S3 for the current session user
 	var s3Enabled bool
@@ -97,13 +95,13 @@ func (h *Handler) handleGetIndex(c *gin.Context) {
 		s3SecretKey = database.GetSetting("s3_secret_key")
 	} else {
 		var childS3 struct {
-			Enabled   int     `db:"s3_enabled"`
+			Enabled   bool    `db:"s3_enabled"`
 			AccessKey *string `db:"s3_access_key"`
 			SecretKey *string `db:"s3_secret_key"`
 		}
 		err := database.RODB.Get(&childS3, "SELECT s3_enabled, s3_access_key, s3_secret_key FROM child_accounts WHERE username = ?", sessionUsername)
 		if err == nil {
-			s3Enabled = childS3.Enabled == 1 && database.GetSetting("s3_enabled") == "true"
+			s3Enabled = childS3.Enabled && database.GetSetting("s3_enabled") == "true"
 			if childS3.AccessKey != nil {
 				s3AccessKey = *childS3.AccessKey
 			}
@@ -116,9 +114,29 @@ func (h *Handler) handleGetIndex(c *gin.Context) {
 	currentRPID, currentOrigins := GetWebAuthnConfig()
 	originsStr := strings.Join(currentOrigins, ",")
 
-	botStatuses := tgclient.GetBotStatuses(h.cfg)
-	botStatusesJSON, _ := json.Marshal(botStatuses)
-	botStatusesStr := string(botStatusesJSON)
+	rawBotTokens := database.GetSetting("bot_tokens")
+	var logGroupID string
+	var botTokens string
+	var botAdminIDs string
+	botStatusesStr := "{}"
+	if isAdmin {
+		logGroupID = h.cfg.LogGroupID
+		botTokens = rawBotTokens
+		botAdminIDs = database.GetSetting("bot_admin_ids")
+		botStatuses := tgclient.GetBotStatuses(h.cfg)
+		if botStatusesJSON, err := json.Marshal(botStatuses); err == nil {
+			botStatusesStr = string(botStatusesJSON)
+		}
+	} else {
+		for _, tok := range strings.Split(rawBotTokens, ",") {
+			if strings.TrimSpace(tok) != "" {
+				// Non-secret sentinel so the frontend keeps showing the Bot File Receipt card
+				// (which checks `botTokens.length > 0`) without exposing actual bot tokens.
+				botTokens = "configured"
+				break
+			}
+		}
+	}
 
 	c.HTML(http.StatusOK, "index.html", gin.H{
 		"webdav_enabled":        webdavEnabled,
@@ -139,10 +157,10 @@ func (h *Handler) handleGetIndex(c *gin.Context) {
 		"storage_used":          userStorageUsed,
 		"theme":                 database.GetUserSetting(sessionUsername, "theme"),
 		"force_change":          forcePasswordChange,
-		"log_group_id":          h.cfg.LogGroupID,
-		"bot_tokens":            database.GetSetting("bot_tokens"),
+		"log_group_id":          logGroupID,
+		"bot_tokens":            botTokens,
 		"bot_statuses":          botStatusesStr,
-		"bot_admin_ids":         database.GetSetting("bot_admin_ids"),
+		"bot_admin_ids":         botAdminIDs,
 		"telegram_user_id":      database.GetUserSetting(sessionUsername, "telegram_user_id"),
 		"bot_pool_upload_folder": func() string {
 			f := database.GetUserSetting(sessionUsername, "bot_pool_upload_folder")
@@ -213,12 +231,7 @@ func (h *Handler) handleGetFiles(c *gin.Context) {
 		decorateFileForResponse(&files[i], username, isAdmin)
 	}
 	var storageUsed int64
-	if isAdmin {
-		database.RODB.Get(&storageUsed, "SELECT COALESCE(SUM(size), 0) FROM files WHERE is_folder = FALSE AND message_id IS NOT NULL AND owner = ?", username)
-	} else {
-		prefix := "/" + username
-		database.RODB.Get(&storageUsed, "SELECT COALESCE(SUM(size), 0) FROM files WHERE (path = ? OR path LIKE ?) AND is_folder = FALSE AND message_id IS NOT NULL", prefix, prefix+"/%")
-	}
+	database.RODB.Get(&storageUsed, "SELECT COALESCE(SUM(size), 0) FROM files WHERE owner = ? AND is_folder = FALSE AND message_id IS NOT NULL AND deleted_at IS NULL", username)
 
 	c.JSON(http.StatusOK, gin.H{
 		"files":        files,
@@ -657,7 +670,7 @@ func (h *Handler) handlePostRemoteUpload(c *gin.Context) {
 
 	if dbPath != "/" {
 		var folder database.File
-		err := database.RODB.Get(&folder, "SELECT is_folder FROM files WHERE path = ? AND filename = ? AND is_folder = TRUE AND owner = ?", filepath.Dir(dbPath), filepath.Base(dbPath), username)
+		err := database.RODB.Get(&folder, "SELECT is_folder FROM files WHERE path = ? AND filename = ? AND is_folder = TRUE AND owner = ? AND deleted_at IS NULL", posixpath.Dir(dbPath), posixpath.Base(dbPath), username)
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "folder_not_found"})
 			return
@@ -1543,17 +1556,17 @@ func (h *Handler) authenticatePublicAPI(c *gin.Context) (string, bool, error) {
 
 	var userStatus struct {
 		Username    string `db:"username"`
-		Enabled     int    `db:"api_enabled"`
-		ForceChange int    `db:"force_password_change"`
+		Enabled     bool   `db:"api_enabled"`
+		ForceChange bool   `db:"force_password_change"`
 	}
 	err := database.RODB.Get(&userStatus, "SELECT username, api_enabled, force_password_change FROM child_accounts WHERE api_key = ?", token)
 	if err != nil || userStatus.Username == "" {
 		return "", false, fmt.Errorf("Invalid API key")
 	}
-	if userStatus.Enabled == 0 {
+	if !userStatus.Enabled {
 		return "", false, fmt.Errorf("API is disabled for this account")
 	}
-	if userStatus.ForceChange == 1 {
+	if userStatus.ForceChange {
 		return "", false, fmt.Errorf("Password change required via web interface before using API")
 	}
 
@@ -1856,9 +1869,9 @@ func (h *Handler) publicShareItem(origin string, fileID int64, shareMode, dbPath
 			var parent struct {
 				ID int64 `db:"id"`
 			}
-			parentPath := filepath.Dir(dbPath)
-			parentName := filepath.Base(dbPath)
-			err := database.RODB.Get(&parent, "SELECT id FROM files WHERE path = ? AND filename = ? AND is_folder = TRUE AND owner = ?", parentPath, parentName, username)
+			parentPath := posixpath.Dir(dbPath)
+			parentName := posixpath.Base(dbPath)
+			err := database.RODB.Get(&parent, "SELECT id FROM files WHERE path = ? AND filename = ? AND is_folder = TRUE AND owner = ? AND deleted_at IS NULL", parentPath, parentName, username)
 			if err == nil {
 				targetID = parent.ID
 			} else {
@@ -1906,14 +1919,14 @@ func (h *Handler) handlePublicShareAPI(c *gin.Context) {
 	}
 
 	fullPath := mapPath(req.Path, username, isAdmin)
-	dbPath := filepath.Dir(fullPath)
-	filename := filepath.Base(fullPath)
+	dbPath := posixpath.Dir(fullPath)
+	filename := posixpath.Base(fullPath)
 
 	var item struct {
 		ID       int64 `db:"id"`
 		IsFolder bool  `db:"is_folder"`
 	}
-	err = database.RODB.Get(&item, "SELECT id, is_folder FROM files WHERE path = ? AND filename = ? AND owner = ?", dbPath, filename, username)
+	err = database.RODB.Get(&item, "SELECT id, is_folder FROM files WHERE path = ? AND filename = ? AND owner = ? AND deleted_at IS NULL AND (is_folder = TRUE OR message_id IS NOT NULL)", dbPath, filename, username)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Item not found"})
 		return

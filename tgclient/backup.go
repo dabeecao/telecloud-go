@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -238,7 +239,8 @@ func zipBackupBundle(dbPath, thumbsDir, targetZip string) error {
 		if err == nil {
 			// Save in ZIP under "data/master.key" or "master.key" depending on where it was found
 			zipPath := "master.key"
-			if strings.Contains(keyFile, "data/") || strings.Contains(keyFile, "/app/data") {
+			normalizedKeyFile := filepath.ToSlash(keyFile)
+			if strings.Contains(normalizedKeyFile, "data/") || strings.Contains(normalizedKeyFile, "/app/data") {
 				zipPath = "data/master.key"
 			}
 			w, err := archive.Create(zipPath)
@@ -265,7 +267,7 @@ func zipBackupBundle(dbPath, thumbsDir, targetZip string) error {
 			if err != nil {
 				return err
 			}
-			header.Name = filepath.Join("thumbnails", relPath)
+			header.Name = posixpath.Join("thumbnails", filepath.ToSlash(relPath))
 			header.Method = zip.Deflate
 
 			writer, err := archive.CreateHeader(header)

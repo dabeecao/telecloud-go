@@ -251,6 +251,7 @@ func setupCheckMiddleware() gin.HandlerFunc {
 					c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "unauthorized"})
 				} else {
 					c.Redirect(http.StatusFound, "/login")
+					c.Abort()
 				}
 				return
 			}
@@ -361,13 +362,13 @@ func authMiddleware() gin.HandlerFunc {
 				} else {
 					var child struct {
 						Hash        string `db:"password_hash"`
-						ForceChange int    `db:"force_password_change"`
+						ForceChange bool   `db:"force_password_change"`
 					}
 					err := database.RODB.Get(&child, "SELECT password_hash, force_password_change FROM child_accounts WHERE username = ?", user)
 					if err == nil && bcrypt.CompareHashAndPassword([]byte(child.Hash), []byte(password)) == nil {
 						sessionUsername = user
 						isAdmin = false
-						forceChange = child.ForceChange == 1
+						forceChange = child.ForceChange
 						authOK = true
 					}
 				}

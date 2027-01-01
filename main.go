@@ -86,7 +86,7 @@ func executeRestart() {
 }
 
 var (
-	version = "v3.10.0"
+	version = "v3.10.1"
 	commit  = "none"
 	date    = "unknown"
 )

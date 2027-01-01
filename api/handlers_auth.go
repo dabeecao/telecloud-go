@@ -1,9 +1,10 @@
 package api
 
 import (
+	"errors"
 	"net/http"
-	"strconv"
 	"strings"
+	"sync"
 	"telecloud/database"
 	"time"
 
@@ -126,23 +127,81 @@ func (h *Handler) handleLogout(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "success"})
 }
 
-func (h *Handler) handleGetResetAdmin(c *gin.Context) {
-	token := strings.TrimSpace(c.Query("token"))
-	dbToken := strings.TrimSpace(database.GetSetting("admin_reset_token"))
-	expiryStr := strings.TrimSpace(database.GetSetting("admin_reset_expiry"))
+// resetAttempts counts bad reset tokens per IP. A 256-bit token cannot be
+// guessed, so the limit exists only to keep token spam out of the audit log:
+// a valid token is always accepted, even from a rate-limited IP. Otherwise
+// anyone sharing the admin's apparent IP (e.g. every client behind an
+// untrusted reverse proxy) could lock the admin out of recovery. It is kept
+// apart from loginAttempts for the same reason.
+var resetAttempts sync.Map
 
-	if token == "" || token != dbToken {
-		c.String(http.StatusForbidden, "Invalid token")
-		return
+const (
+	resetMaxAttempts = 5
+	resetLockout     = 15 * time.Minute
+)
+
+func resetRateLimited(ip string) bool {
+	v, ok := resetAttempts.Load(ip)
+	if !ok {
+		return false
 	}
+	att := v.(loginAttempt)
+	if time.Since(att.last) >= resetLockout {
+		resetAttempts.Delete(ip)
+		return false
+	}
+	return att.count >= resetMaxAttempts
+}
 
-	expiry, _ := strconv.ParseInt(expiryStr, 10, 64)
-	if time.Now().Unix() > expiry {
-		c.String(http.StatusForbidden, "Token expired")
-		return
+func bumpResetAttempt(ip string) {
+	var att loginAttempt
+	if v, ok := resetAttempts.Load(ip); ok {
+		att = v.(loginAttempt)
+	}
+	att.count++
+	att.last = time.Now()
+	resetAttempts.Store(ip, att)
+}
+
+// rejectResetToken handles a failed token check and returns the HTTP status
+// and error code for the client. Rate-limited IPs get 429 without being
+// counted or audited again, so a flood costs one audit row per lockout window.
+func rejectResetToken(c *gin.Context, err error) (int, string) {
+	ip := c.ClientIP()
+	if resetRateLimited(ip) {
+		return http.StatusTooManyRequests, "too_many_requests"
+	}
+	bumpResetAttempt(ip)
+	database.LogAuditFromCtx(c, database.GetSetting("admin_username"), database.AuditActionAdminReset, "", database.AuditStatusDenied)
+	if errors.Is(err, database.ErrAdminResetExpired) {
+		return http.StatusForbidden, "token_expired"
+	}
+	return http.StatusForbidden, "invalid_token"
+}
+
+// handleGetResetAdmin serves the reset form. `telecloud -resetpass` puts the
+// token in the URL fragment (#token=...), which browsers never send, so it
+// stays out of reverse-proxy access logs; the page reads it client-side and
+// POSTs it in the body. A ?token= query (links printed by older builds) is
+// still validated here so the operator gets an immediate error.
+func (h *Handler) handleGetResetAdmin(c *gin.Context) {
+	if token := strings.TrimSpace(c.Query("token")); token != "" {
+		if err := database.CheckAdminResetToken(token); err != nil {
+			status, code := rejectResetToken(c, err)
+			msg := map[string]string{
+				"too_many_requests": "Too many requests",
+				"token_expired":     "Token expired",
+			}[code]
+			if msg == "" {
+				msg = "Invalid token"
+			}
+			c.String(status, msg)
+			return
+		}
 	}
 
 	setCSRFCookie(c)
+	c.Header("Cache-Control", "no-store")
 	c.HTML(http.StatusOK, "reset-admin.html", gin.H{
 		"version": h.cfg.Version,
 		"asset_v": h.AssetVersion(),
@@ -151,41 +210,41 @@ func (h *Handler) handleGetResetAdmin(c *gin.Context) {
 
 func (h *Handler) handlePostResetAdmin(c *gin.Context) {
 	token := strings.TrimSpace(c.PostForm("token"))
-	if token == "" {
-		token = strings.TrimSpace(c.Query("token"))
-	}
 	password := c.PostForm("password")
 
-	dbToken := strings.TrimSpace(database.GetSetting("admin_reset_token"))
-	expiryStr := strings.TrimSpace(database.GetSetting("admin_reset_expiry"))
-
-	if token == "" || token != dbToken {
-		c.JSON(http.StatusForbidden, gin.H{"error": "invalid_token"})
+	if err := database.CheckAdminResetToken(token); err != nil {
+		status, code := rejectResetToken(c, err)
+		c.JSON(status, gin.H{"error": code})
+		return
+	}
+	if password == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password_required"})
 		return
 	}
 
-	expiry, _ := strconv.ParseInt(expiryStr, 10, 64)
-	if time.Now().Unix() > expiry {
-		c.JSON(http.StatusForbidden, gin.H{"error": "token_expired"})
-		return
-	}
-
+	// Hash before consuming the token so a rejected password does not burn it.
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password_too_long"})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_to_hash_password"})
 		return
 	}
 
-	database.SetSetting("admin_password_hash", string(hashedPassword))
-	database.DeleteSetting("admin_reset_token")
-	database.DeleteSetting("admin_reset_expiry")
-
-	// Clear admin sessions
-	adminUser := database.GetSetting("admin_username")
-	if adminUser != "" {
-		database.DB.Exec("DELETE FROM sessions WHERE username = ?", adminUser)
+	adminUser, err := database.CompleteAdminReset(token, string(hashedPassword))
+	if errors.Is(err, database.ErrAdminResetInvalid) || errors.Is(err, database.ErrAdminResetExpired) {
+		status, code := rejectResetToken(c, err)
+		c.JSON(status, gin.H{"error": code})
+		return
 	}
-	database.LogAuditFromCtx(c, adminUser, database.AuditActionAdminReset, "", database.AuditStatusOK)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "reset_failed"})
+		return
+	}
 
+	resetAttempts.Delete(c.ClientIP())
+	database.LogAuditFromCtx(c, adminUser, database.AuditActionAdminReset, "", database.AuditStatusOK)
 	c.JSON(http.StatusOK, gin.H{"status": "success"})
 }

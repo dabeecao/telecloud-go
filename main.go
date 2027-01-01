@@ -36,8 +36,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
-
 	"telecloud/api"
 	"telecloud/config"
 	"telecloud/database"
@@ -99,7 +97,7 @@ func main() {
 
 	authFlag := flag.Bool("auth", false, "Run the terminal authentication flow for a Userbot session")
 	versionFlag := flag.Bool("version", false, "Show version information")
-	resetPassFlag := flag.Bool("resetpass", false, "Reset admin username and password")
+	resetPassFlag := flag.Bool("resetpass", false, "Issue a one-time link to reset the admin password")
 	flag.Parse()
 
 	if *versionFlag {
@@ -140,21 +138,26 @@ func main() {
 	cfg.LoadFromDB(database.GetSetting)
 
 	if *resetPassFlag {
-		token := uuid.New().String()
-		expiry := time.Now().Add(15 * time.Minute).Unix()
-		database.SetSetting("admin_reset_token", token)
-		database.SetSetting("admin_reset_expiry", fmt.Sprintf("%d", expiry))
-
-		siteURL := database.GetSetting("site_url")
+		if database.GetSetting("admin_username") == "" {
+			fatalf("No admin account exists yet. Open /setup in the browser to create one.")
+		}
+		token, expiresAt, err := database.CreateAdminResetToken()
+		if err != nil {
+			fatalf("Could not create admin reset token: %v", err)
+		}
+		siteURL := strings.TrimRight(strings.TrimSpace(database.GetSetting("site_url")), "/")
 		if siteURL == "" {
 			siteURL = "http://<your-domain-or-ip>"
 		}
-
 		log.Println("================================================================")
 		log.Println("ADMIN PASSWORD RESET INITIATED")
 		log.Printf("Please visit the following URL to reset your admin password:\n")
-		log.Printf("%s/reset-admin?token=%s\n", siteURL, token)
-		log.Println("This link will expire in 15 minutes.")
+		// The token goes in the fragment so browsers never send it to the
+		// server or a reverse proxy; the reset page reads it client-side.
+		log.Printf("%s/reset-admin#token=%s\n", siteURL, token)
+		log.Printf("This link can be used once and expires at %s (%d minutes).\n",
+			expiresAt.Format("2006-01-02 15:04:05"), int(database.AdminResetTTL.Minutes()))
+		log.Println("Setting the new password signs out every admin session and removes all admin passkeys.")
 		log.Println("================================================================")
 		waitExitOnWindows()
 		return
